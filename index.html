@@ -6689,32 +6689,49 @@
                 const name = (meta && meta.name) || `${t.artist} - ${t.title}.m4a`;
                 if (_musicIsMedian()) {
                     _musicSavePending = { blob, name };
+                    let canShareFile = false;
+                    try { canShareFile = !!(navigator.canShare && navigator.canShare({ files: [new File([blob], name, { type: blob.type || 'audio/mpeg' })] })); } catch (e) { canShareFile = false; }
                     _musicSheetOpen(_musicSheetTitle('Simpan lagu'),
-                        `<div style="font-size:12px;color:#888;padding:12px 0 4px;line-height:1.6">${_mEsc(name)}<br>Coba "Unduh langsung" dulu. Kalau tidak ada file yang tersimpan, pakai "Bagikan".</div>` +
-                        _musicSheetRow('fa-solid fa-download', 'Unduh langsung', 'musicSaveLocalDirect()') +
-                        _musicSheetRow('fa-solid fa-share-nodes', 'Bagikan / simpan lewat menu', 'musicSaveLocalShare()'));
+                        `<div style="font-size:12px;color:#888;padding:12px 0 4px;line-height:1.6">${_mEsc(name)}<br>Median tidak punya jalur resmi untuk menyimpan file dari memori aplikasi, jadi ada beberapa cara yang bisa dicoba. Beri tahu mana yang berhasil.</div>` +
+                        _musicSheetRow('fa-solid fa-download', 'Unduh lewat Median', 'musicSaveLocalDirect()') +
+                        (canShareFile ? _musicSheetRow('fa-solid fa-share-nodes', 'Kirim lewat menu Berbagi', 'musicSaveLocalShareSheet()') : '') +
+                        _musicSheetRow('fa-regular fa-file-audio', 'Buka dengan aplikasi lain', 'musicSaveLocalShare()'));
                     return;
                 }
                 _musicBlobSave(blob, name);
             } catch (e) { _warn('musicDownloadLocal', e); showToast('Gagal menyimpan lagu'); }
         }
-        function _musicBlobSave(blob, name) {
-            const url = URL.createObjectURL(new Blob([blob], { type: 'application/octet-stream' }));
+        function _musicBlobSave(blob, name, keepType) {
+            const url = URL.createObjectURL(new Blob([blob], { type: keepType ? (blob.type || 'audio/mpeg') : 'application/octet-stream' }));
             _musicAnchorSave(url, name);
             setTimeout(() => URL.revokeObjectURL(url), 120000);
         }
-        function musicSaveLocalShare() {
+        function musicSaveLocalShare() {   // "Buka dengan": tautan blob dengan tipe asli (mp3/m4a) agar yang tampil pemutar/pengelola file
             const p = _musicSavePending;
             musicCloseTrackMenu();
-            if (p) _musicBlobSave(p.blob, p.name);
+            if (p) _musicBlobSave(p.blob, p.name, true);
         }
-        function musicSaveLocalDirect() {
+        async function musicSaveLocalShareSheet() {   // menu Berbagi sistem (jika WebView mendukung Web Share untuk file)
             const p = _musicSavePending;
             musicCloseTrackMenu();
             if (!p) return;
-            if (p.blob.size > 8 * 1024 * 1024) { showToast('File terlalu besar untuk unduh langsung, memakai menu Bagikan', 3200); _musicBlobSave(p.blob, p.name); return; }
+            try { await navigator.share({ files: [new File([p.blob], p.name, { type: p.blob.type || 'audio/mpeg' })], title: p.name }); }
+            catch (e) { if (!e || e.name !== 'AbortError') showToast('Menu Berbagi tidak bisa dibuka'); }
+        }
+        function musicSaveLocalDirect() {   // jembatan Median (downloadFile) dengan data URL; cadangan: tautan data URL biasa
+            const p = _musicSavePending;
+            musicCloseTrackMenu();
+            if (!p) return;
+            if (p.blob.size > 8 * 1024 * 1024) { showToast('File terlalu besar (maks 8 MB) untuk cara ini', 3200); return; }
             const r = new FileReader();
-            r.onload = () => { _musicAnchorSave(r.result.replace(/^data:[^;,]*/, 'data:application/octet-stream'), p.name); showToast('Mengunduh…'); };
+            r.onload = () => {
+                const href = r.result.replace(/^data:[^;,]*/, 'data:application/octet-stream');
+                const bridge = (window.median && window.median.share && window.median.share.downloadFile) || (window.gonative && window.gonative.share && window.gonative.share.downloadFile);
+                try {
+                    if (bridge) bridge({ url: href, filename: p.name, open: false }); else _musicAnchorSave(href, p.name);
+                    showToast('Mengunduh…');
+                } catch (e) { _warn('saveLocalDirect', e); showToast('Gagal memulai unduhan'); }
+            };
             r.onerror = () => showToast('Gagal membaca file');
             r.readAsDataURL(p.blob);
         }
