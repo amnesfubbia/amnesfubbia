@@ -10156,6 +10156,55 @@
         }
 
         // Helper: terjemahkan teks panjang dengan chunking (maks 450 char per request)
+        // ── Terjemahan EN→ID untuk sinopsis film & episode ────────────────────────────────────────
+        // Google (gtx) dulu, MyMemory sebagai cadangan. Kegagalan diberi jenis supaya pengguna tahu sebabnya:
+        // 'net' = tidak ada koneksi, 'busy' = layanan membatasi permintaan (HTTP 429), 'server' = respons bermasalah.
+        const _trCache = {};   // kunci = teks asli (bukan nomor episode), jadi tidak tertukar antar judul
+        function _trErr(kind, msg) { const e = new Error(msg || kind); e.kind = kind; return e; }
+        function _trSplit(text, max) {
+            const sentences = text.match(/[^.!?]+[.!?]*\s*/g) || [text];
+            const chunks = []; let cur = '';
+            for (const s of sentences) {
+                if ((cur + s).length > max && cur) { chunks.push(cur.trim()); cur = s; } else cur += s;
+            }
+            if (cur.trim()) chunks.push(cur.trim());
+            return chunks;
+        }
+        async function _googleTranslate(text) {
+            const out = [];
+            for (const part of _trSplit(text, 1200)) {   // alamat dibatasi panjangnya; teks panjang dipotong per kalimat
+                let res;
+                try { res = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=id&dt=t&q=${encodeURIComponent(part)}`); }
+                catch (e) { throw _trErr('net', 'tidak ada koneksi'); }
+                if (!res.ok) throw _trErr(res.status === 429 ? 'busy' : 'server', 'HTTP ' + res.status);
+                let data; try { data = await res.json(); } catch (e) { throw _trErr('server', 'respons bukan JSON'); }
+                if (!data || !Array.isArray(data[0])) throw _trErr('server', 'format tidak dikenal');
+                out.push(data[0].map(x => (x && x[0]) || '').join(''));
+            }
+            return out.join(' ').trim();
+        }
+        async function translateEnToId(text) {
+            text = String(text || '').trim();
+            if (!text) return '';
+            if (_trCache[text]) return _trCache[text];
+            let result = '', lastErr = null;
+            try { result = await _googleTranslate(text); } catch (e) { lastErr = e; }
+            if (!result) {
+                try {
+                    const r = await translateTextChunked(text, 'en', 'id');
+                    if (r && r !== text && !/MYMEMORY WARNING/i.test(r)) result = r;
+                } catch (e) { lastErr = lastErr || _trErr('net', 'tidak ada koneksi'); }
+            }
+            if (!result) throw lastErr || _trErr('server', 'terjemahan kosong');
+            _trCache[text] = result;
+            return result;
+        }
+        function _trFailLabel(e) {
+            if (!navigator.onLine || (e && e.kind === 'net')) return 'Tidak ada koneksi';
+            if (e && e.kind === 'busy') return 'Layanan sibuk, coba lagi';
+            return 'Gagal, coba lagi';
+        }
+
         async function translateTextChunked(text, from, to) {
             const CHUNK = 450;
             if (text.length <= CHUNK) {
@@ -11927,14 +11976,12 @@
                 if (!isTranslated) {
                     const oldText = btn.innerText; btn.innerText = "Menerjemahkan...";
                     try {
-                        const res = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=id&dt=t&q=${encodeURIComponent(globalEnDesc)}`);
-                        const data = await res.json();
-                        const translated = data[0].map(x => x[0]).join('');
+                        const translated = await translateEnToId(globalEnDesc);
                         originalIndoDesc = translated;
                         globalFullDesc = translated;
                         isTranslated = true;
                         btn.innerText = "Lihat Asli";
-                    } catch(e) { btn.innerText = "Gagal menerjemahkan"; setTimeout(()=>btn.innerText=oldText, 2000); }
+                    } catch(e) { _dbg('filmTranslate', e); btn.innerText = _trFailLabel(e); setTimeout(()=>btn.innerText=oldText, 2500); }
                 } else {
                     globalFullDesc = globalEnDesc;
                     isTranslated = false;
@@ -12275,13 +12322,36 @@
             loadEpisodes();
         }
 
+        let _epLoadReq = 0;
+        function _epShowError(msg) {
+            const g = document.getElementById('episodeGrid');
+            if (!g) return;
+            g.innerHTML = `<div style="padding:18px 16px;text-align:center;color:#888;font-size:12px;line-height:1.6">${msg}<br><span onclick="loadEpisodes()" style="display:inline-block;margin-top:8px;padding:7px 16px;border:1px solid #333;border-radius:14px;color:#fff;font-weight:700;cursor:pointer">Coba lagi</span></div>`;
+            const pag = document.getElementById('epPagination'); if (pag) pag.style.display = 'none';
+        }
         async function loadEpisodes() { 
             activeSeason = document.getElementById('seasonSel').value;
             activeEpisode = 1;
             _epPage = 0;
             document.querySelectorAll('.ep-card').forEach(b => b.classList.remove('active-ep'));
-            let data = await fetchWithCache(`https://api.themoviedb.org/3/tv/${window.currentMediaId}/season/${activeSeason}?api_key=${API_KEY}&language=en-US`);
-            _allEpisodes = data.episodes || [];
+            const req = ++_epLoadReq;
+            let data;
+            try {
+                data = await fetchWithCache(`https://api.themoviedb.org/3/tv/${window.currentMediaId}/season/${activeSeason}?api_key=${API_KEY}&language=en-US`);
+            } catch (e) {
+                if (req !== _epLoadReq) return;
+                _dbg('loadEpisodes', e);
+                _allEpisodes = [];
+                _epShowError(!navigator.onLine || /fetch|timeout|network/i.test(e.message) ? 'Tidak ada koneksi atau jaringan terlalu lambat.' : 'Episode gagal dimuat.');
+                return;
+            }
+            if (req !== _epLoadReq) return;   // pengguna sudah pindah musim/judul
+            if (!data || !Array.isArray(data.episodes)) {
+                _allEpisodes = [];
+                _epShowError(data && data.status_code === 25 ? 'Server data film sedang membatasi permintaan. Coba lagi sebentar.' : 'Daftar episode untuk musim ini tidak tersedia.');
+                return;
+            }
+            _allEpisodes = data.episodes;
             renderEpisodePage();
             // Sorot episode terakhir yang ditonton (fitur lanjut tonton)
             _applyResumeEpisode();
@@ -12379,33 +12449,28 @@
             const synEl = document.getElementById(`syn-${epId}`);
             if (!synEl) return;
             const originalText = synEl.getAttribute('data-original') || synEl.textContent;
-            // Toggle: jika sudah diterjemahkan, balik ke EN
+            // Toggle: jika sudah diterjemahkan, balik ke asli
             if (btn.getAttribute('data-translated') === '1') {
                 synEl.textContent = originalText;
                 btn.textContent = 'Lihat Terjemahan';
                 btn.setAttribute('data-translated', '0');
                 return;
             }
-            // Simpan original jika belum
+            if (btn.getAttribute('data-busy') === '1') return;   // abaikan ketukan ganda saat sedang menerjemahkan
             if (!synEl.getAttribute('data-original')) synEl.setAttribute('data-original', originalText);
-            // Cek cache
-            if (_epTranslateCache[epId]) {
-                synEl.textContent = _epTranslateCache[epId];
-                btn.textContent = 'Lihat Asli';
-                btn.setAttribute('data-translated', '1');
-                return;
-            }
+            btn.setAttribute('data-busy', '1');
             btn.textContent = 'Menerjemahkan...';
             try {
-                const res = await fetch(`https://translate.googleapis.com/translate_a/single?client=gtx&sl=en&tl=id&dt=t&q=${encodeURIComponent(originalText)}`);
-                const data = await res.json();
-                const translated = data[0].map(x => x[0]).join('');
-                _epTranslateCache[epId] = translated;
+                const translated = await translateEnToId(originalText);
                 synEl.textContent = translated;
                 btn.textContent = 'Lihat Asli';
                 btn.setAttribute('data-translated', '1');
-            } catch(e) {
-                btn.textContent = 'Lihat Terjemahan';
+            } catch (e) {
+                _dbg('epTranslate', e);
+                btn.textContent = _trFailLabel(e);   // tampilkan sebabnya sebentar, lalu kembali ke tombol semula
+                setTimeout(() => { if (btn.getAttribute('data-translated') !== '1') btn.textContent = 'Lihat Terjemahan'; }, 2500);
+            } finally {
+                btn.removeAttribute('data-busy');
             }
         }
 
